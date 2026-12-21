@@ -168,3 +168,110 @@ export function noticeFor(fresh) {
 
 // A fresh key per action, kept for its retries.
 export const newKey = () => `herdr-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+
+// ── Herdr context: which space a thread belongs to, filters, keyboard scrolling ──
+
+// A folder without its trailing slashes ("/" stays "/").
+const trimSlash = (p) => {
+  const s = String(p ?? "");
+  return s.length > 1 ? s.replace(/\/+$/, "") || "/" : s;
+};
+
+// `path` is `folder` or inside it (a "/" boundary: /a/bc is not inside /a/b).
+export function pathInside(path, folder) {
+  const p = trimSlash(path);
+  const f = trimSlash(folder);
+  if (!p || !f) return false;
+  return p === f || p.startsWith(f === "/" ? "/" : `${f}/`);
+}
+
+const projectRoots = (list) => new Map((list?.projects ?? []).map((p) => [p.id, p.root]));
+
+// A thread row's project root: the list's `projects` entry its `project_id`
+// names, else a `project` object on the row itself.
+const rootOf = (row, roots) => roots.get(row?.project_id) ?? row?.project?.root ?? null;
+
+// The space a project root belongs to, by id: among the spaces on `machine`
+// (null: this computer) whose folder is the root or contains it, the deepest
+// folder. Null when none.
+export function spaceOf(spaces, machine, root) {
+  let best = null;
+  let bestLen = -1;
+  for (const s of Array.isArray(spaces) ? spaces : []) {
+    if ((s?.machine ?? null) !== (machine ?? null)) continue;
+    if (!pathInside(root, s.folder)) continue;
+    const len = trimSlash(s.folder).length;
+    if (len > bestLen) { best = s; bestLen = len; }
+  }
+  return best ? best.id : null;
+}
+
+// How many threads wait on you per space: { "<space id>": n }, only n > 0, keys
+// sorted so two equal results stringify the same.
+export function spaceCounts(list, spaces, machine) {
+  const roots = projectRoots(list);
+  const counts = {};
+  for (const s of list?.sections ?? []) {
+    if (!WAITS_ON_YOU.has(s.id)) continue;
+    for (const row of s.threads ?? []) {
+      const id = spaceOf(spaces, machine, rootOf(row, roots));
+      if (id != null) counts[id] = (counts[id] ?? 0) + 1;
+    }
+  }
+  return Object.fromEntries(Object.entries(counts).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+}
+
+// The list keeping only the rows `keep(row)` accepts (sections stay, maybe empty).
+export const filterList = (list, keep) =>
+  list ? { ...list, sections: (list.sections ?? []).map((s) => ({ ...s, threads: (s.threads ?? []).filter(keep) })) } : list;
+
+// A row predicate for a filter: { kind: "space", space } or { kind: "session", session }.
+// A session matches the row's author or any participant (an object with
+// `session`, or the session id itself).
+export function filterRows(list, filter, spaces, machine) {
+  if (filter?.kind === "space") {
+    const roots = projectRoots(list);
+    return (row) => spaceOf(spaces, machine, rootOf(row, roots)) === filter.space;
+  }
+  if (filter?.kind === "session") {
+    const is = (x) => (typeof x === "string" ? x : x?.session) === filter.session;
+    return (row) => is(row?.author) || (row?.participants ?? []).some(is);
+  }
+  return () => true;
+}
+
+// The host of an Inbox address ("https://box.ts.net:39431" -> "box.ts.net:39431"),
+// or null when it isn't one.
+export function hostOf(url) {
+  const m = /^[a-z][a-z0-9+.-]*:\/\/(?:[^/?#@]*@)?([^/?#]+)/i.exec(String(url ?? ""));
+  return m ? m[1] : null;
+}
+
+// Where a key press scrolls a list of `count` direct children, given the area's
+// position `{ y, view, content }` (offset, viewport and content heights). A
+// ScrollHandle can only reveal a child, not move by pixels, so children stand
+// in for pixels at their average height. `last` is the previous result: a press
+// that finds the area still where that one left it (the child it revealed was
+// already partly in view) goes one child further. Returns `{ index, key, y }`
+// to reveal, or null.
+export function scrollTarget(key, pos, count, last = null) {
+  if (!(count > 0) || !(pos?.content > 0) || !(pos?.view > 0)) return null;
+  const avg = pos.content / count;
+  const clamp = (i) => Math.max(0, Math.min(count - 1, i));
+  const top = clamp(Math.floor(pos.y / avg));
+  const bottom = clamp(Math.ceil((pos.y + pos.view) / avg) - 1);
+  const page = Math.max(1, Math.floor(pos.view / avg) - 1);
+  let index;
+  switch (key) {
+    case "pagedown": index = bottom + page; break;
+    case "pageup": index = top - page; break;
+    case "down": index = bottom + 1; break;
+    case "up": index = top - 1; break;
+    case "end": index = count - 1; break;
+    case "home": index = 0; break;
+    default: return null;
+  }
+  const stuck = last && last.key === key && last.y === pos.y && key !== "home" && key !== "end";
+  if (stuck) index = last.index + (key === "pagedown" || key === "down" ? 1 : -1);
+  return { index: clamp(index), key, y: pos.y };
+}

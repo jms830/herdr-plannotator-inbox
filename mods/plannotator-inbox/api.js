@@ -1,7 +1,8 @@
-// The Plannotator Inbox on this computer, through the same loopback routes its
-// own window uses. No pairing and no token: the Inbox serves its window on
-// 127.0.0.1 and refuses a foreign Origin; Herdr's fetch sends none.
-// Nothing here talks to anything but 127.0.0.1.
+// The Plannotator Inbox, through the same routes its own window uses. No pairing
+// and no token: the Inbox serves its window without one and refuses a foreign
+// Origin; Herdr's fetch sends none. An Inbox on this computer is found through
+// its registry file and always reached on 127.0.0.1; one on another computer is
+// reached at the address the pane is given (props.url), nowhere else.
 
 import { readTextFile, home } from "herdr";
 import { isMessageId, parseEvents } from "./model.js";
