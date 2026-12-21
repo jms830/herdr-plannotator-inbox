@@ -45,6 +45,16 @@ test("only threads waiting on you count; unknown projects and empty folders map 
   expect(M.spaceCounts(l, [...spaces, { id: "home", folder: "", machine: "pigwai" }], "pigwai")).toEqual({ "s-stack": 1 });
 });
 
+test("a space also covers where its terminals are now; a home-folder space takes only its own folder", () => {
+  const moved = { id: "s-moved", folder: "/home/j/old/stack", machine: "pigwai", tabs: [{ id: "t1" }] };
+  const home = { id: "s-home", folder: "/home/j", machine: "pigwai", tabs: [] };
+  const placed = M.withPlaces([moved, home], [{ tab: "t1", cwd: "/home/j/stack/" }, { tab: "other", cwd: "/home/j/other" }]);
+  expect(placed[0].places).toEqual(["/home/j/old/stack", "/home/j/stack"]);
+  const l = list([row("a", "p1"), row("b", "p3"), row("c", "home")], [...projects, { id: "home", name: "j", root: "/home/j" }]);
+  expect(M.spaceCounts(l, placed, "pigwai")).toEqual({ "s-home": 1, "s-moved": 1 });
+  expect(M.spaceOf([{ id: "w", folder: "C:\\Users\\me".replaceAll("\\", "/"), machine: null }], null, "C:/Users/me/proj")).toBe(null);
+});
+
 test("pathInside needs a / boundary and treats / as everything", () => {
   expect(M.pathInside("/a/bc", "/a/b")).toBe(false);
   expect(M.pathInside("/a/b/", "/a/b")).toBe(true);

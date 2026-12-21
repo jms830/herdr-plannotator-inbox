@@ -6,7 +6,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, TextView, TextareaState, Textarea, ScrollHandle } from "gpui-base";
-import { props, theme, exec, notify, shared, setShared, layout, run, nextCommand, spaces, focused } from "herdr";
+import { props, theme, exec, notify, shared, setShared, layout, run, nextCommand, spaces, focused, panes } from "herdr";
 import { findInbox, Inbox } from "./api.js";
 import * as M from "./model.js";
 
@@ -336,7 +336,7 @@ export default class InboxPane extends View {
   // The per-space waiting counts, shared (only on a change; a test copy never writes).
   publishSpaces() {
     if (this.dataDir || !this.list) return;
-    const counts = M.spaceCounts(this.list, spaces(), this.machine);
+    const counts = M.spaceCounts(this.list, M.withPlaces(spaces(), panes()), this.machine);
     if (JSON.stringify(shared(SPACES_KEY) ?? {}) !== JSON.stringify(counts)) setShared(SPACES_KEY, counts);
   }
 
@@ -369,7 +369,7 @@ export default class InboxPane extends View {
   visibleList() {
     if (!this.filter) return this.list;
     const f = this.filter.kind === "space" ? { kind: "space", space: this.filterSpace() } : this.filter;
-    return M.filterList(this.list, M.filterRows(this.list, f, spaces(), this.machine));
+    return M.filterList(this.list, M.filterRows(this.list, f, M.withPlaces(spaces(), panes()), this.machine));
   }
 
   filterLabel() {

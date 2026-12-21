@@ -191,17 +191,35 @@ const projectRoots = (list) => new Map((list?.projects ?? []).map((p) => [p.id, 
 // names, else a `project` object on the row itself.
 const rootOf = (row, roots) => roots.get(row?.project_id) ?? row?.project?.root ?? null;
 
+// A space with the folders it covers: where it was made and where its terminals are now (a space
+// made before its project moved still works there). `panes` is Herdr's panes(), each with `tab`
+// and `cwd`; a space's tabs are `space.tabs[].id`.
+export function withPlaces(spaces, panes) {
+  return (Array.isArray(spaces) ? spaces : []).map((s) => {
+    const tabs = new Set((s?.tabs ?? []).map((t) => t.id));
+    const cwds = (Array.isArray(panes) ? panes : []).filter((p) => tabs.has(p.tab) && p.cwd).map((p) => p.cwd);
+    return { ...s, places: [...new Set([s?.folder, ...cwds].filter(Boolean).map(trimSlash))] };
+  });
+}
+
+// A folder this shallow (/, /home, /home/me, C:/Users/me counts its drive out) is a catch-all, such as a
+// space opened in the home folder: it takes only a project at exactly that folder, never the ones inside.
+const shallow = (folder) => trimSlash(folder).replace(/^[A-Za-z]:/, "").split("/").filter(Boolean).length < 3;
+
 // The space a project root belongs to, by id: among the spaces on `machine`
-// (null: this computer) whose folder is the root or contains it, the deepest
-// folder. Null when none.
+// (null: this computer) with a folder (its `places`, else `folder`) that is the
+// root or contains it, the deepest folder. Null when none.
 export function spaceOf(spaces, machine, root) {
   let best = null;
   let bestLen = -1;
   for (const s of Array.isArray(spaces) ? spaces : []) {
     if ((s?.machine ?? null) !== (machine ?? null)) continue;
-    if (!pathInside(root, s.folder)) continue;
-    const len = trimSlash(s.folder).length;
-    if (len > bestLen) { best = s; bestLen = len; }
+    for (const folder of s.places ?? [s.folder]) {
+      if (!pathInside(root, folder)) continue;
+      if (shallow(folder) && trimSlash(root) !== trimSlash(folder)) continue;
+      const len = trimSlash(folder).length;
+      if (len > bestLen) { best = s; bestLen = len; }
+    }
   }
   return best ? best.id : null;
 }
