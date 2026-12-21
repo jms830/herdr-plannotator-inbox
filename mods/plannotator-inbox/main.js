@@ -442,28 +442,36 @@ export default class InboxPane extends View {
     return this.url ? M.hostOf(this.url) ?? this.url : null;
   }
 
+  // Row one: title, count, the controls (fits 300 px: nothing in it shrinks but a thread's title).
+  // Row two, on the list: which Inbox, truncated, its full address in the tooltip.
   header(t) {
     const waiting = M.waitingCount(this.list);
     const spaceOn = this.filter?.kind === "space" && this.filter.space == null;
-    return h_flex().h(36).flex_none().px(10).gap(8).items_center().bg(t.chrome).border_b(1).border_color(t.border)
+    const host = this.source();
+    const top = h_flex().h(36).flex_none().px(10).gap(8).items_center()
       .when(Boolean(this.openId), (el) => el.child(this.iconButton(t, "back", "chevron-left", "Back to the Inbox", (_e, cx) => this.back(cx))))
       .child(this.openId
         ? div().flex_1().min_w(0).truncate().font_semibold().child(this.thread?.thread_name || this.thread?.subject || "…")
-        : h_flex().flex_1().min_w(0).gap(6).items_center()
-          .child(div().flex_none().font_semibold().child("Inbox"))
-          .child(div().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(this.source() ?? "this computer")))
+        : div().flex_none().font_semibold().child("Inbox"))
       .when(!this.openId && waiting > 0, (el) => el.child(
         div().flex_none().px(7).h(18).rounded(9).bg(t.accent).text_color(t.accent_foreground).text_size(11).font_semibold()
-          .flex().items_center().child(`${waiting} waiting`)))
+          .whitespace_nowrap().flex().items_center().child(`${waiting} waiting`)))
+      .when(!this.openId, (el) => el.child(div().flex_1().min_w(0)))
       .when(this.status === "ready" && !this.openId, (el) => el.child(
-        div().id("this-space").flex_none().px(6).h(24).rounded(5).flex().items_center().text_size(12)
+        div().id("this-space").flex_none().px(6).h(24).rounded(5).flex().items_center().text_size(12).whitespace_nowrap()
           .text_color(spaceOn ? t.foreground : t.muted).when(spaceOn, (e) => e.bg(t.selected))
           .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .tooltip("Only threads in the space you're in")
           .on_click((_e, cx) => this.toggleSpaceFilter(cx)).child("This space")))
       .when(this.status === "ready", (el) => el.child(
-        div().id("open-browser").flex_none().px(6).h(24).rounded(5).flex().items_center().text_size(12).text_color(t.muted)
-          .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
-          .on_click((_e, cx) => this.openInBrowser(cx)).child("Open in browser ↗")));
+        div().id("open-browser").flex_none().size(24).rounded(5).flex().items_center().justify_center().text_size(14).text_color(t.muted)
+          .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Open in browser")
+          .on_click((_e, cx) => this.openInBrowser(cx)).child("↗")));
+    return v_flex().flex_none().bg(t.chrome).border_b(1).border_color(t.border)
+      .child(top)
+      .when(!this.openId, (el) => el.child(
+        div().id("inbox-source").px(10).pb(6).truncate().text_size(11.5).text_color(t.dim)
+          .tooltip(this.url ?? "The Inbox on this computer").child(host ?? "this computer")));
   }
 
   // The active filter, with a × that clears it.

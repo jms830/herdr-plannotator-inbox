@@ -10,12 +10,13 @@ One mod, `plannotator-inbox`, in two modes: the **pane** (the default) and the *
 
 **The pane**, filling its block on `background`:
 
-- **Header**, 36 px, `chrome`, 1 px `border` line under it, 10 px side padding, 8 px gaps:
+- **Header**, `chrome`, 1 px `border` line under it, built to fit 300 px. Row one, 36 px, 10 px side padding, 8 px gaps (only a thread's title shrinks):
   - in a thread, a 24 px back button (`mods/workspace-chrome/chevron-left.svg`, 14 px, `muted`, `hover` background);
-  - the title, semibold, truncated: "Inbox", or the thread's name or subject;
-  - on the list, when threads wait on you, an 18 px `accent` pill "N waiting" (11 px semibold `accent_foreground`, radius 9);
-  - on the list, "This space" (12 px, 24 px high, radius 5; `selected` background while on) that filters to the focused Herdr space; and beside the title "Inbox", in 11.5 px `dim`, the Inbox's host (`props.url`) or "this computer";
-  - "Open in browser ↗", 12 px `muted`, 24 px high, radius 5, `hover` background.
+  - the title, semibold: "Inbox" (never clipped), or the thread's name or subject (truncated);
+  - on the list, when threads wait on you, an 18 px `accent` pill "N waiting" (11 px semibold `accent_foreground`, radius 9), then free space;
+  - on the list, "This space" (12 px, 24 px high, radius 5; `selected` background while on) that filters to the focused Herdr space;
+  - a 24 px "↗" button (14 px `muted`, `hover` background, tooltip "Open in browser").
+  - Row two, on the list only: the Inbox's host (`props.url`) or "this computer", 11.5 px `dim`, 10 px side padding, truncated, the full address in its tooltip.
 - **Filter chip**, on the list while a filter is on: a 22 px pill on `selected`, "This space: <name>" or "Session <first 4 characters>…", with a 22 px × that clears it. A filter that leaves nothing says "No threads in this space." (or "…from that session.") with a "Show all" button.
 - **List**, scrolling. Sections in the Inbox's own order (stopped, holding, waiting, new, sent, quiet), empty ones left out, each a 28 px header: an 11 px chevron (`dim`), the Inbox's label uppercased (11 px semibold; `foreground` for stopped, holding and waiting, else `muted`), and its count (`dim`). Quiet starts folded. Each thread is a row, 12 px side and 7 px vertical padding, `hover` background:
   - a 6 px dot when it's unread or has messages you haven't seen (`blocked` for stopped and holding, else `accent`), and the name, semibold when the dot shows;
