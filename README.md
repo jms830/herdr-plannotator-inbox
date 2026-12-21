@@ -13,7 +13,9 @@ Unofficial: not part of, or endorsed by, the Plannotator project.
 - **Live**: it checks for changes every 3 seconds.
 - **Status-bar indicator** with the waiting count, running from Herdr's start, and **a notification** when an agent asks you something new (each question once). Clicking either opens the pane.
 - **Open in browser ↗** for what the pane doesn't draw: images, attachments, action items, the board, settings.
-- **Local only.** It talks to the Inbox on `127.0.0.1` the way the Inbox's own window does: no pairing, no account, nothing sent anywhere else.
+- **Local by default.** It talks to the Inbox on `127.0.0.1` the way the Inbox's own window does: no pairing, no account, nothing sent anywhere else. With `props.url` it reads an Inbox on another computer instead, and the header says which one. If that one can't be reached, the pane says "Can't reach <host>" with a Retry button; it never starts an Inbox on this computer in its place.
+- **Per space.** With `props.machine` set (the Herdr machine the Inbox's projects live on), threads are mapped to Herdr spaces by project folder. The pane's "This space" button, or another mod asking through shared state, filters the list to one space or one agent session, shown as a chip you clear with ×. The waiting counts per space are published for anything that badges spaces.
+- **Keyboard.** Click the list or a thread, then PageUp, PageDown, Home, End, Up and Down scroll it (by thread or message, not by pixel). The reply box keeps its own keys.
 
 ## Install
 

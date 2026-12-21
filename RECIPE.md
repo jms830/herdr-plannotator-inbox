@@ -1,6 +1,6 @@
 # Plannotator Inbox
 
-Your [Plannotator](https://github.com/backnotprop/plannotator) Inbox inside Herdr: the threads your coding agents left you, their questions as cards you answer in place, and a reply box that sends your answers back to the agent. A small "Inbox" piece in the status bar watches from the moment Herdr starts, shows how many threads wait on you, and pops a notification when an agent asks you something new. It talks to the Inbox on your own computer the way the Inbox's own browser window does: no pairing, nothing leaves the machine. Unofficial; not part of Plannotator.
+Your [Plannotator](https://github.com/backnotprop/plannotator) Inbox inside Herdr: the threads your coding agents left you, their questions as cards you answer in place, and a reply box that sends your answers back to the agent. A small "Inbox" piece in the status bar watches from the moment Herdr starts, shows how many threads wait on you, and pops a notification when an agent asks you something new. It talks to the Inbox on your own computer the way the Inbox's own browser window does (no pairing, nothing leaves the machine), or to one on another computer you name in `props.url`. Unofficial; not part of Plannotator.
 
 ![Plannotator Inbox](preview.png)
 
@@ -14,7 +14,9 @@ One mod, `plannotator-inbox`, in two modes: the **pane** (the default) and the *
   - in a thread, a 24 px back button (`mods/workspace-chrome/chevron-left.svg`, 14 px, `muted`, `hover` background);
   - the title, semibold, truncated: "Inbox", or the thread's name or subject;
   - on the list, when threads wait on you, an 18 px `accent` pill "N waiting" (11 px semibold `accent_foreground`, radius 9);
+  - on the list, "This space" (12 px, 24 px high, radius 5; `selected` background while on) that filters to the focused Herdr space; and beside the title "Inbox", in 11.5 px `dim`, the Inbox's host (`props.url`) or "this computer";
   - "Open in browser ↗", 12 px `muted`, 24 px high, radius 5, `hover` background.
+- **Filter chip**, on the list while a filter is on: a 22 px pill on `selected`, "This space: <name>" or "Session <first 4 characters>…", with a 22 px × that clears it. A filter that leaves nothing says "No threads in this space." (or "…from that session.") with a "Show all" button.
 - **List**, scrolling. Sections in the Inbox's own order (stopped, holding, waiting, new, sent, quiet), empty ones left out, each a 28 px header: an 11 px chevron (`dim`), the Inbox's label uppercased (11 px semibold; `foreground` for stopped, holding and waiting, else `muted`), and its count (`dim`). Quiet starts folded. Each thread is a row, 12 px side and 7 px vertical padding, `hover` background:
   - a 6 px dot when it's unread or has messages you haven't seen (`blocked` for stopped and holding, else `accent`), and the name, semibold when the dot shows;
   - a meta line, 11.5 px `dim` (`blocked` for stopped and holding): project · "N open questions" or "answered, not sent" · age ("just now", "5m", "3h", "2d", then the date);
@@ -29,7 +31,7 @@ One mod, `plannotator-inbox`, in two modes: the **pane** (the default) and the *
     - Already answered: a 12 px icon (`circle-check` when sent, else `clock`), "Sent", "Answered, not sent", "Closed" or "Replaced by a newer question", and what was answered.
     - An action item: "An action item: open it in the browser to mark it done."
   - **Reply area**: `chrome`, 1 px `border` line above, 10 px padding: a 3-row text box, "Reply to the agent…", then a status line (11.5 px; `blocked` for an error, else `dim`) and a 28 px Send button (radius 6, semibold; `solid` / `solid_foreground` when there's something to send, else `hover` / `dim`) that reads "Send", "Send N answers" or "Sending…".
-- **No Inbox**: "The Plannotator Inbox isn't running." (`muted`, 18 px padding), a 28 px `solid` button "Start the Inbox", and "It also starts by itself when an agent sends you something." (12 px `dim`). While it looks: "Connecting to the Plannotator Inbox…".
+- **No Inbox**: "The Plannotator Inbox isn't running." (`muted`, 18 px padding), a 28 px `solid` button "Start the Inbox", and "It also starts by itself when an agent sends you something." (12 px `dim`). While it looks: "Connecting to the Plannotator Inbox…". With `props.url` set it names the host instead: "Connecting to <host>…", then "Can't reach <host>." with a "Retry" button (looks again at once) and no Start button.
 
 **The indicator**, filling its block (about 104 px wide in a 28 px status bar): 12 px side padding, 6 px gaps, centered, a 1 px `border` line on top, background `props.background` (a theme color name; default `chrome`, as Herdr's own status bar), 11.8 px text:
 
@@ -40,16 +42,17 @@ One mod, `plannotator-inbox`, in two modes: the **pane** (the default) and the *
 
 ## How it behaves
 
-- **Finding the Inbox.** It reads the port from Plannotator's own record, `<data dir>/inbox/inbox.json`, where the data dir is `props.dataDir`, else `~/.local/share/plannotator`, else `~/.plannotator`. It only ever talks to `http://127.0.0.1:<port>`, and checks `GET /api/inbox/health` first. The record is read again after any failure.
+- **Finding the Inbox.** With `props.url`, that address, and `GET /api/inbox/health` checked first. Otherwise it reads the port from Plannotator's own record, `<data dir>/inbox/inbox.json`, where the data dir is `props.dataDir`, else `~/.local/share/plannotator`, else `~/.plannotator`; it then only talks to `http://127.0.0.1:<port>`. The record is read again after any failure.
 - **Live.** Every 3 seconds it asks what changed since its last look (`GET /api/inbox/events?cursor=N&once=1`). Any change reloads the list, and the open thread when the change touches it. A new server session (the Inbox restarted) reconnects; no answer shows "isn't running" (or "off") until it answers again. Archived threads aren't listed.
 - **Opening a thread** marks it seen (`POST /api/inbox/threads/:id/seen` through its newest message): the dot and "new since you looked" clear. It never marks a thread read: that would close its open questions unanswered.
 - **Answering.** Click a choice to pick it (single: one; again to unpick; multiple: any), or type in a free-text box. Send posts one reply per message that asked: the picks and text for that message's open questions, with any words in the reply box on the last one (`POST /api/inbox/messages/:id/reply`). Words alone go to the newest agent message. The agent gets one message with your words and an "Answers to your questions" section, as from the Inbox's window. Each Send carries a key kept for its retries, so a second click on the same content never posts twice. If the question changed meanwhile, the thread reloads and says so.
 - **Open in browser ↗** opens the same thread in the Inbox's window (`…/#thread=<id>`), for what the pane doesn't draw: images, attachments, action items, the board, settings. A link in a message opens in the browser when it's `http(s)`; others do nothing.
-- **Start the Inbox** runs `plannotator inbox --background` (with `PLANNOTATOR_DATA_DIR` set when `props.dataDir` is).
+- **Start the Inbox** runs `plannotator inbox --background` (with `PLANNOTATOR_DATA_DIR` set when `props.dataDir` is). It is only offered, and only runs, without `props.url`.
 - **Notifications.** When an agent asks something new (an open question or action item it hasn't announced before), a Herdr notification: "<agent> asks you" (or "needs you to do something", or "N new questions in your Inbox") with the question, at most 200 characters. Each is announced once, remembered across reloads (the last 500). Answering or sending never announces again. The indicator does the notifying whenever it's in the layout (`props.indicator`, default node id `inbox-indicator`); the pane then stays quiet, so nothing notifies twice. Clicking a notification runs `plannotator-inbox.open` (the indicator opens the pane), or `props.openCommand`; it has no click when the pane already shows.
 - **The indicator's click** opens the pane, or closes it when it already shows: it selects the pane's node in its stack and shows the container (`layout.select`, `layout.show`, `layout.hide`).
 - **Commands**: `plannotator-inbox.open` and `plannotator-inbox.toggle` do the same from a key or another mod. Herdr delivers mod commands to shown copies only; the indicator always is.
-- **Badges.** The number of threads waiting on you is kept in shared state `plannotator-inbox.waiting` (null when none), for a tab-bar button's badge.
+- **Shared state.** `plannotator-inbox.waiting`: the number of threads waiting on you (null when none), for a tab-bar button's badge. `plannotator-inbox.spaces`: `{ "<space id>": n }`, how many waiting threads each Herdr space has (only spaces with some; written on a change). A thread is in a space when the space's `machine` equals `props.machine` (null: this computer) and the thread's project folder is the space's `folder` or inside it (`/` boundary, trailing slashes ignored); of several spaces the deepest folder wins. `plannotator-inbox.focus`, written by other mods to filter the pane: `{ kind: "space", space: "<space id>", at: <ms> }` or `{ kind: "session", session: "<agent session id>", at: <ms> }`. A new `at` is a new request; the pane opens its list filtered, with the chip. A request already over 10 seconds old when the pane first starts is ignored. A session matches threads whose author or any participant is that session.
+- **Keyboard.** The pane takes the keyboard when its list or thread is clicked (never from the reply box, which keeps its keys). PageUp, PageDown, Home, End, Up and Down then reveal the thread (list) or message (thread) they mean, using the average height of what's there: Herdr's `ScrollHandle` reveals a child but can't move by pixels, so one message taller than the pane scrolls as a whole.
 - A copy with `props.dataDir` set (a test against a throwaway Inbox) never notifies and never writes the badge.
 
 ## Built from
@@ -69,6 +72,7 @@ One mod, `plannotator-inbox`, in two modes: the **pane** (the default) and the *
   | `mode` | pane | `"indicator"` for the status-bar piece |
   | `dataDir` | the locations above | Plannotator's data dir, when `PLANNOTATOR_DATA_DIR` names another (mods can't read environment variables) |
   | `url` | none | an Inbox on another computer by its address (published over a tailnet with `plannotator inbox --tailscale`), used instead of this computer's; "Open in browser" opens it there too |
+  | `machine` | none (this computer) | the Herdr machine name (`spaces()[i].machine`) the Inbox's project folders belong to; needed to map threads to spaces when `url` points at another computer |
   | `thread` | | a thread id to open straight away (pane) |
   | `panel` / `stack` / `node` | `panel` / `panel-body` / `inbox` | the container the indicator shows, the stack in it, and the pane's node in that stack |
   | `indicator` | `inbox-indicator` | the indicator's node id (the pane stays quiet while it's in the layout) |
