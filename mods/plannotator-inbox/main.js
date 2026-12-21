@@ -1,12 +1,12 @@
 // The Plannotator Inbox as a Herdr pane: the threads that wait on you, a thread's
 // messages, and its questions as cards you answer here. It talks to the Inbox on
-// this computer the way the Inbox's own window does (api.js); anything the pane
-// doesn't draw (images, attachments, the board, settings) is one click away in
-// the browser.
+// this computer, or on another one (props.url), the way the Inbox's own window
+// does (api.js); anything the pane doesn't draw (images, attachments, the board,
+// settings) is one click away in the browser.
 
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, TextView, TextareaState, Textarea } from "gpui-base";
-import { props, theme, exec, notify, shared, setShared, layout, run, nextCommand } from "herdr";
+import { v_flex, h_flex, TextView, TextareaState, Textarea, ScrollHandle } from "gpui-base";
+import { props, theme, exec, notify, shared, setShared, layout, run, nextCommand, spaces, focused } from "herdr";
 import { findInbox, Inbox } from "./api.js";
 import * as M from "./model.js";
 
@@ -15,6 +15,16 @@ const POLL_MS = 3000;
 // How many threads wait on you, in shared state, for anything that shows a badge
 // (a tab-bar button). A test copy (props.dataDir) never writes it.
 const WAITING_KEY = "plannotator-inbox.waiting";
+// How many threads wait on you in each space, in shared state: { "<space id>": n }
+// (only spaces with some). Written whenever it changes, for anything that badges a space.
+const SPACES_KEY = "plannotator-inbox.spaces";
+// Another mod asks the pane to filter its list: { kind: "space", space, at } or
+// { kind: "session", session, at } (`at`: ms, a new one is a new request).
+const FOCUS_KEY = "plannotator-inbox.focus";
+// A request older than this when the pane first looks was meant for an earlier pane.
+const FOCUS_FRESH_MS = 10000;
+// Keys that scroll the open list or thread (a ScrollHandle can only reveal a child).
+const SCROLL_KEYS = new Set(["pageup", "pagedown", "home", "end", "up", "down"]);
 const STATE_WORDS = { picked: "Answered, not sent", sent: "Sent", closed: "Closed", superseded: "Replaced by a newer question" };
 // How many announced question ids are remembered (so a reload never repeats one).
 const ANNOUNCED_KEEP = 500;
@@ -40,6 +50,9 @@ export default class InboxPane extends View {
     // props.url: an Inbox on another computer, by its address (one the person published over their tailnet,
     // `plannotator inbox --tailscale`), used instead of this computer's own.
     this.url = str(p.url)?.replace(/\/+$/, "") ?? null;
+    // props.machine: the Herdr machine name the Inbox's project folders belong to (null: this
+    // computer), to tell which space a thread is in. Set it with props.url.
+    this.machine = str(p.machine);
     // "indicator": the status bar's always-shown "Inbox · N", which watches and
     // notifies from Herdr's start; otherwise the full pane.
     this.mode = p.mode === "indicator" ? "indicator" : "pane";
@@ -68,6 +81,17 @@ export default class InboxPane extends View {
     this.error = "";
     this.sending = false;
     this.polling = false;
+    // A list filter: { kind: "space", space } (space null: whichever is focused) or { kind: "session", session }.
+    this.filter = null;
+    this.focusAt = 0;
+    this.focusLooked = false;
+    // Keyboard: the pane's focus handle (taken when its list or thread is clicked, never
+    // from the reply box) and where each scroll area is, so the arrow and page keys can scroll.
+    this.focus = cx.focus_handle();
+    this.listScroll = ScrollHandle.new();
+    this.threadScroll = ScrollHandle.new();
+    this.listCount = 0;
+    this.lastScroll = null;
     this.reply = TextareaState.new({ placeholder: "Reply to the agent…", rows: 3 });
     cx.spawn(async (cx) => { await this.connect(); cx.notify(); });
     // `plannotator-inbox.open` / `.toggle` (keys, a notification's click). Herdr
@@ -114,6 +138,7 @@ export default class InboxPane extends View {
     // The toolbar's Inbox button shows this count (shared state, only on a change).
     const waiting = M.waitingCount(list);
     if (!this.dataDir && shared(WAITING_KEY) !== waiting) setShared(WAITING_KEY, waiting || null);
+    this.publishSpaces();
   }
 
   async loadThread(id) {
@@ -133,6 +158,8 @@ export default class InboxPane extends View {
   // server session, or no answer) reconnects.
   poll(cx) {
     if (this.polling) return;
+    this.publishSpaces();
+    this.syncFocus();
     this.polling = true;
     cx.spawn(async (cx) => {
       try {
@@ -206,6 +233,7 @@ export default class InboxPane extends View {
 
   open(id, cx) {
     this.openId = id;
+    this.lastScroll = null;
     this.thread = null;
     this.error = this.flash = "";
     cx.notify();
@@ -224,6 +252,7 @@ export default class InboxPane extends View {
 
   back(cx) {
     this.openId = null;
+    this.lastScroll = null;
     this.thread = null;
     this.error = this.flash = "";
     cx.notify();
@@ -278,6 +307,7 @@ export default class InboxPane extends View {
   }
 
   start(cx) {
+    if (this.url) return; // another computer's Inbox is never started from here
     this.status = "connecting";
     cx.notify();
     cx.spawn(async (cx) => {
@@ -291,6 +321,88 @@ export default class InboxPane extends View {
     });
   }
 
+  // Try the Inbox again now, without waiting for the next poll.
+  retry(cx) {
+    this.status = "connecting";
+    cx.notify();
+    cx.spawn(async (cx) => {
+      await this.connect();
+      cx.notify();
+    });
+  }
+
+  // ── Herdr context: spaces and filters ─────────────────────────────────────
+
+  // The per-space waiting counts, shared (only on a change; a test copy never writes).
+  publishSpaces() {
+    if (this.dataDir || !this.list) return;
+    const counts = M.spaceCounts(this.list, spaces(), this.machine);
+    if (JSON.stringify(shared(SPACES_KEY) ?? {}) !== JSON.stringify(counts)) setShared(SPACES_KEY, counts);
+  }
+
+  // Apply a filter another mod asked for (FOCUS_KEY) once per new `at`; true when it did.
+  syncFocus() {
+    if (this.mode !== "pane") return false;
+    const f = shared(FOCUS_KEY);
+    const at = Number(f?.at);
+    if (!Number.isFinite(at) || at <= this.focusAt) return false;
+    const stale = !this.focusLooked && Date.now() - at > FOCUS_FRESH_MS;
+    this.focusAt = at;
+    this.focusLooked = true;
+    if (stale) return false;
+    const filter = f.kind === "space" && f.space ? { kind: "space", space: String(f.space) }
+      : f.kind === "session" && f.session ? { kind: "session", session: String(f.session) } : null;
+    if (!filter) return false;
+    this.filter = filter;
+    this.openId = null;
+    this.thread = null;
+    this.lastScroll = null;
+    return true;
+  }
+
+  // The space a space filter means: the one it names, else the one Herdr has focused.
+  filterSpace() {
+    return this.filter?.space ?? focused()?.space ?? "";
+  }
+
+  // The list as the filter leaves it.
+  visibleList() {
+    if (!this.filter) return this.list;
+    const f = this.filter.kind === "space" ? { kind: "space", space: this.filterSpace() } : this.filter;
+    return M.filterList(this.list, M.filterRows(this.list, f, spaces(), this.machine));
+  }
+
+  filterLabel() {
+    if (this.filter.kind === "session") return `Session ${this.filter.session.slice(0, 4)}…`;
+    const id = this.filterSpace();
+    return `This space: ${spaces().find((s) => s.id === id)?.name ?? id}`;
+  }
+
+  toggleSpaceFilter(cx) {
+    this.filter = this.filter?.kind === "space" && this.filter.space == null ? null : { kind: "space", space: null };
+    cx.notify();
+  }
+
+  clearFilter(cx) {
+    this.filter = null;
+    cx.notify();
+  }
+
+  // PageUp/PageDown/Home/End/Up/Down on the pane itself (not on the reply box, which
+  // has the keyboard when it's clicked): reveal the child the key means.
+  onKey(e, cx) {
+    if (!this.focus.is_focused() || !SCROLL_KEYS.has(e.keystroke)) return;
+    const thread = Boolean(this.openId);
+    const handle = thread ? this.threadScroll : this.listScroll;
+    const count = thread ? (this.thread?.messages?.length ?? 0) : this.listCount;
+    const pos = { y: handle.offset().y, view: handle.viewport_size().height, content: handle.content_size().height };
+    const hit = M.scrollTarget(e.keystroke, pos, count, this.lastScroll);
+    if (!hit) return;
+    this.lastScroll = hit;
+    handle.scroll_to_item(hit.index);
+    cx.stop_propagation();
+  }
+
   openInBrowser(cx) {
     if (!this.inbox) return;
     cx.open_url(this.openId ? this.inbox.threadUrl(this.openId) : this.inbox.threadUrl(null));
@@ -301,8 +413,11 @@ export default class InboxPane extends View {
   render() {
     const t = theme();
     if (this.mode === "indicator") return this.indicator(t);
+    this.syncFocus();
     return v_flex().id("inbox-root").size_full().min_h(0).bg(t.background).text_color(t.foreground).text_size(13)
+      .track_focus(this.focus).on_key_down((e, cx) => this.onKey(e, cx))
       .child(this.header(t))
+      .when(this.status === "ready" && !this.openId && Boolean(this.filter), (el) => el.child(this.filterChip(t)))
       .child(this.status === "ready" ? (this.openId ? this.threadView(t) : this.listView(t)) : this.placeholder(t));
   }
 
@@ -322,19 +437,43 @@ export default class InboxPane extends View {
       .when(!ready, (el) => el.child(div().text_color(t.dim).child(this.status === "offline" ? "off" : "…")));
   }
 
+  // Where this Inbox is: its host (props.url), else this computer.
+  source() {
+    return this.url ? M.hostOf(this.url) ?? this.url : null;
+  }
+
   header(t) {
     const waiting = M.waitingCount(this.list);
-    const title = this.openId ? (this.thread?.thread_name || this.thread?.subject || "…") : "Inbox";
+    const spaceOn = this.filter?.kind === "space" && this.filter.space == null;
     return h_flex().h(36).flex_none().px(10).gap(8).items_center().bg(t.chrome).border_b(1).border_color(t.border)
       .when(Boolean(this.openId), (el) => el.child(this.iconButton(t, "back", "chevron-left", "Back to the Inbox", (_e, cx) => this.back(cx))))
-      .child(div().flex_1().min_w(0).truncate().font_semibold().child(title))
+      .child(this.openId
+        ? div().flex_1().min_w(0).truncate().font_semibold().child(this.thread?.thread_name || this.thread?.subject || "…")
+        : h_flex().flex_1().min_w(0).gap(6).items_center()
+          .child(div().flex_none().font_semibold().child("Inbox"))
+          .child(div().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(this.source() ?? "this computer")))
       .when(!this.openId && waiting > 0, (el) => el.child(
         div().flex_none().px(7).h(18).rounded(9).bg(t.accent).text_color(t.accent_foreground).text_size(11).font_semibold()
           .flex().items_center().child(`${waiting} waiting`)))
+      .when(this.status === "ready" && !this.openId, (el) => el.child(
+        div().id("this-space").flex_none().px(6).h(24).rounded(5).flex().items_center().text_size(12)
+          .text_color(spaceOn ? t.foreground : t.muted).when(spaceOn, (e) => e.bg(t.selected))
+          .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => this.toggleSpaceFilter(cx)).child("This space")))
       .when(this.status === "ready", (el) => el.child(
         div().id("open-browser").flex_none().px(6).h(24).rounded(5).flex().items_center().text_size(12).text_color(t.muted)
           .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
           .on_click((_e, cx) => this.openInBrowser(cx)).child("Open in browser ↗")));
+  }
+
+  // The active filter, with a × that clears it.
+  filterChip(t) {
+    return h_flex().flex_none().px(10).py(6).gap(8).items_center().border_b(1).border_color(t.border)
+      .child(h_flex().gap(6).items_center().pl(9).h(22).rounded(11).bg(t.selected).text_size(12)
+        .child(div().truncate().child(this.filterLabel()))
+        .child(div().id("clear-filter").flex_none().size(22).rounded(11).flex().items_center().justify_center().text_color(t.muted)
+          .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => this.clearFilter(cx)).child("×")));
   }
 
   iconButton(t, id, icon, _label, onClick) {
@@ -345,20 +484,42 @@ export default class InboxPane extends View {
 
   placeholder(t) {
     const offline = this.status === "offline";
+    const host = this.source();
+    const button = (id, label, onClick) => div().id(id).flex_none().self_start().px(12).h(28).rounded(6).flex().items_center()
+      .bg(t.solid).text_color(t.solid_foreground).font_semibold().cursor_pointer().hover((s) => s.opacity(0.88))
+      .on_click(onClick).child(label);
+    // Another computer's Inbox: say which, and only offer to look again (never to start one here).
+    if (host) {
+      return v_flex().flex_1().p(18).gap(10).text_color(t.muted)
+        .child(div().child(offline ? `Can't reach ${host}.` : `Connecting to ${host}…`))
+        .when(offline, (el) => el
+          .child(button("retry-inbox", "Retry", (_e, cx) => this.retry(cx)))
+          .child(div().text_size(12).text_color(t.dim).child("Check that its Inbox is running and published, and that this computer can reach it. It tries again every few seconds.")));
+    }
     return v_flex().flex_1().p(18).gap(10).text_color(t.muted)
       .child(div().child(offline ? "The Plannotator Inbox isn't running." : "Connecting to the Plannotator Inbox…"))
       .when(offline, (el) => el
-        .child(div().id("start-inbox").flex_none().self_start().px(12).h(28).rounded(6).flex().items_center()
-          .bg(t.solid).text_color(t.solid_foreground).font_semibold().cursor_pointer().hover((s) => s.opacity(0.88))
-          .on_click((_e, cx) => this.start(cx)).child("Start the Inbox"))
+        .child(button("start-inbox", "Start the Inbox", (_e, cx) => this.start(cx)))
         .child(div().text_size(12).text_color(t.dim).child("It also starts by itself when an agent sends you something.")));
   }
 
   listView(t) {
-    const groups = M.groupSections(this.list);
-    const body = v_flex().id("inbox-list").flex_1().min_h(0).overflow_y_scrollbar();
-    if (!groups.length) return body.child(div().p(18).text_color(t.muted).child("Nothing in your Inbox."));
-    return body.children(groups.flatMap((g) => {
+    const groups = M.groupSections(this.visibleList());
+    const body = v_flex().id("inbox-list").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.listScroll)
+      .on_mouse_down("left", () => this.focus.focus());
+    if (!groups.length) {
+      this.listCount = 0;
+      // Filtered to nothing, with threads outside the filter: say so, and offer them all.
+      if (this.filter && M.groupSections(this.list).length) {
+        return body.child(v_flex().p(18).gap(10).text_color(t.muted)
+          .child(div().child(this.filter.kind === "session" ? "No threads from that session." : "No threads in this space."))
+          .child(div().id("show-all").flex_none().self_start().px(12).h(28).rounded(6).flex().items_center()
+            .bg(t.solid).text_color(t.solid_foreground).font_semibold().cursor_pointer().hover((s) => s.opacity(0.88))
+            .on_click((_e, cx) => this.clearFilter(cx)).child("Show all")));
+      }
+      return body.child(div().p(18).text_color(t.muted).child("Nothing in your Inbox."));
+    }
+    const children = groups.flatMap((g) => {
       const folded = this.folded.has(g.id);
       const head = h_flex().id(`sec-${g.id}`).h(28).px(12).gap(6).items_center().text_size(11).font_semibold()
         .text_color(M.WAITS_ON_YOU.has(g.id) ? t.foreground : t.muted).cursor_pointer().hover((s) => s.bg(t.hover))
@@ -367,7 +528,9 @@ export default class InboxPane extends View {
         .child(div().child(g.label.toUpperCase()))
         .child(div().text_color(t.dim).child(String(g.rows.length)));
       return [head, ...(folded ? [] : g.rows.map((r) => this.row(t, r)))];
-    }));
+    });
+    this.listCount = children.length;
+    return body.children(children);
   }
 
   row(t, r) {
@@ -375,7 +538,7 @@ export default class InboxPane extends View {
     const q = r.questions ?? {};
     const urgent = r.section === "stopped" || r.section === "holding";
     const meta = [
-      r.project?.name,
+      r.project?.name ?? this.list?.projects?.find((p) => p.id === r.project_id)?.name,
       q.open ? `${q.open} open question${q.open > 1 ? "s" : ""}` : r.answered_not_sent ? "answered, not sent" : null,
       M.ago(r.last_at),
     ].filter(Boolean).join(" · ");
@@ -390,7 +553,8 @@ export default class InboxPane extends View {
 
   threadView(t) {
     const thread = this.thread;
-    const scroll = v_flex().id("inbox-thread").flex_1().min_h(0).overflow_y_scrollbar();
+    const scroll = v_flex().id("inbox-thread").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.threadScroll)
+      .on_mouse_down("left", () => this.focus.focus());
     if (!thread) return v_flex().flex_1().min_h(0).child(scroll.child(div().p(18).text_color(t.muted).child(this.error || "Loading…")));
     const drafts = this.allDrafts();
     const plan = M.sendPlan(thread, drafts, this.reply.value());
