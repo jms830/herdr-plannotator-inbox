@@ -9,6 +9,82 @@ export const isMessageId = (id) => typeof id === "string" && /^msg_[0-9A-Z]{26}$
 export const SECTIONS = ["stopped", "holding", "waiting", "new", "sent", "quiet"];
 export const WAITS_ON_YOU = new Set(["stopped", "holding", "waiting"]);
 
+// ── color ─────────────────────────────────────────────────────────────────
+
+const rgb = (hex) => [1, 3, 5].map((i) => parseInt(String(hex).slice(i, i + 2), 16));
+// Opaque only: a translucent color's contrast depends on what's under it.
+const isHex = (c) => /^#[0-9a-f]{6}(ff)?$/i.test(c ?? "");
+
+// `share` (0..1) of `b` mixed into `a`; `a` when either isn't a hex color.
+export function mix(a, b, share) {
+  if (!isHex(a) || !isHex(b)) return a;
+  const y = rgb(b);
+  return `#${rgb(a).map((v, i) => Math.round(v + (y[i] - v) * share).toString(16).padStart(2, "0")).join("")}`;
+}
+
+// The WCAG contrast ratio of two hex colors, 1 to 21.
+export function contrast(a, b) {
+  const [hi, lo] = [a, b].map((c) => {
+    const [r, g, bl] = rgb(c).map((v) => (v / 255 <= 0.04045 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * bl;
+  }).sort((x, y) => y - x);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+// `color`, moved toward `ink` only as far as it takes to reach `least` contrast on every one of `grounds`.
+export function readable(color, grounds, ink, least = 4.5) {
+  if (!isHex(color) || !isHex(ink)) return color;
+  for (let share = 0; share < 1; share += 0.05) {
+    const c = mix(color, ink, share);
+    if (grounds.every((g) => !isHex(g) || contrast(c, g) >= least)) return c;
+  }
+  return ink;
+}
+
+// The theme with the pane's own roles added, all derived from it, so any theme works: `card`,
+// `line` (a card's edge), `control` (an input's edge, 3:1), `mine` (your messages), `ask` and
+// `ask_line` (an open question). `muted` and `dim` are lifted to 4.5:1 where the theme's aren't.
+export function palette(t) {
+  const card = mix(t.background, t.foreground, 0.045);
+  const mine = mix(t.background, t.accent, 0.16);
+  const ask = mix(t.background, t.accent, 0.08);
+  const grounds = [t.background, t.chrome, card, mine, ask];
+  return {
+    ...t, card, mine, ask,
+    line: mix(t.background, t.foreground, 0.12),
+    ask_line: mix(t.background, t.accent, 0.5),
+    control: readable(mix(t.background, t.foreground, 0.25), [t.background, t.chrome, ask], t.foreground, 3),
+    muted: readable(t.muted, grounds, t.foreground),
+    dim: readable(t.dim, grounds, t.foreground),
+  };
+}
+
+// A lasting color for a name (a project, an agent), from the theme's terminal colors.
+const HUES = ["ansi4", "ansi5", "ansi6", "ansi2", "ansi3"];
+export function hueOf(t, name) {
+  let h = 0;
+  for (const ch of String(name ?? "")) h = (h * 31 + ch.codePointAt(0)) >>> 0;
+  return t[HUES[h % HUES.length]] ?? t.accent;
+}
+
+// The color a section goes by.
+export const toneOf = (t, section) =>
+  ({ stopped: t.blocked, holding: t.working, waiting: t.accent, new: t.done })[section] ?? t.dim;
+
+// What a row's pill says, or null: { label, tone } with the tone a theme color name.
+export function rowPill(r) {
+  const n = r.questions?.open ?? 0;
+  if (r.section === "stopped") return { label: "Stopped", tone: "blocked" };
+  if (n) return { label: `${n} question${n > 1 ? "s" : ""}`, tone: r.section === "holding" ? "working" : "accent" };
+  if (r.answered_not_sent) return { label: "Not sent", tone: "working" };
+  if (r.delivery?.state === "undelivered") return { label: "Undelivered", tone: "working" };
+  return null;
+}
+
+// The index of the first message you haven't seen, by the list row's count of them; null when all
+// are seen, or none is (a "New" line above the very first message says nothing).
+export const firstNew = (count, unseen) => (unseen > 0 && unseen < count ? count - unseen : null);
+
 // A message body as the agent wrote it, minus the question and action blocks
 // (they are drawn as cards from the server's parsed `questions`), and with
 // images as plain text: TextView would otherwise try to load them, and the
@@ -47,10 +123,10 @@ export function ago(iso, now = Date.now()) {
 }
 
 // The list's rows grouped for drawing: [{id, label, rows}], in SECTIONS order,
-// empty sections left out.
+// empty sections left out. A section this copy doesn't know (a newer Inbox) comes first.
 export function groupSections(list) {
-  const byId = new Map((list?.sections ?? []).map((s) => [s.id, s]));
-  return SECTIONS.map((id) => byId.get(id)).filter((s) => s && s.threads?.length)
+  const sections = (list?.sections ?? []).filter((s) => s.threads?.length);
+  return [...sections.filter((s) => !SECTIONS.includes(s.id)), ...SECTIONS.map((id) => sections.find((s) => s.id === id)).filter(Boolean)]
     .map((s) => ({ id: s.id, label: s.label ?? s.id, rows: s.threads }));
 }
 

@@ -6,11 +6,12 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, TextView, TextareaState, Textarea, ScrollHandle } from "gpui-base";
-import { props, theme, exec, notify, shared, setShared, layout, run, nextCommand, spaces, focused, panes } from "herdr";
+import { props, theme, exec, notify, shared, setShared, layout, run, nextCommand, spaces, focused, panes, openOverlay, closeOverlay } from "herdr";
 import { findInbox, Inbox } from "./api.js";
 import * as M from "./model.js";
 
 const ICONS = "mods/workspace-chrome";
+const CLEAR = "#00000000";
 const POLL_MS = 3000;
 // How many threads wait on you, in shared state, for anything that shows a badge
 // (a tab-bar button). A test copy (props.dataDir) never writes it.
@@ -54,8 +55,9 @@ export default class InboxPane extends View {
     // computer), to tell which space a thread is in. Set it with props.url.
     this.machine = str(p.machine);
     // "indicator": the status bar's always-shown "Inbox · N", which watches and
-    // notifies from Herdr's start; otherwise the full pane.
-    this.mode = p.mode === "indicator" ? "indicator" : "pane";
+    // notifies from Herdr's start. "window": the pane popped out over the window
+    // (the pane opens it). Otherwise the pane.
+    this.mode = p.mode === "indicator" || p.mode === "window" ? p.mode : "pane";
     this.ids = Object.fromEntries(Object.entries(DEFAULT_IDS).map(([k, d]) => [k, str(p[k]) ?? d]));
     // What a notification's click runs; by default the indicator opens the pane.
     this.openCommand = str(p.openCommand);
@@ -68,7 +70,7 @@ export default class InboxPane extends View {
     this.cursor = null;
     this.session = null;
     // props.thread opens straight onto one thread (a link from elsewhere).
-    this.openId = this.mode === "pane" && M.isMessageId(props()?.thread) ? props().thread : null;
+    this.openId = null;
     this.thread = null;
     this.drafts = {}; // "<message id>/<question key>" -> { selected: [labels] }
     this.texts = new Map(); // same key -> TextareaState, for free-text questions
@@ -92,11 +94,14 @@ export default class InboxPane extends View {
     this.threadScroll = ScrollHandle.new();
     this.listCount = 0;
     this.lastScroll = null;
-    this.reply = TextareaState.new({ placeholder: "Reply to the agent…", rows: 3 });
+    this.replies = new Map(); // thread id -> its reply box, so a draft stays with its thread
+    this.newFrom = null; // the open thread's first unseen message, by index
+    this.jump = false; // the thread is loading: go to its newest part once it's here
+    if (this.mode !== "indicator" && M.isMessageId(p.thread)) this.enter(p.thread);
     cx.spawn(async (cx) => { await this.connect(); cx.notify(); });
     // `plannotator-inbox.open` / `.toggle` (keys, a notification's click). Herdr
     // delivers them to shown copies only, so the always-shown indicator answers.
-    cx.spawn(async (cx) => {
+    if (this.mode !== "window") cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
         if (c === "open") this.openPanel();
@@ -145,6 +150,13 @@ export default class InboxPane extends View {
     const { thread } = await this.inbox.thread(id);
     if (this.openId !== id) return;
     this.thread = thread;
+    if (this.jump) {
+      this.jump = false;
+      const count = thread.messages?.length ?? 0;
+      const row = M.groupSections(this.list).flatMap((g) => g.rows).find((r) => r.thread_id === id);
+      this.newFrom = M.firstNew(count, row?.unseen);
+      if (count) this.threadScroll.scroll_to_item(this.newFrom ?? count - 1);
+    }
     for (const m of thread.messages ?? []) {
       for (const q of m.questions ?? []) {
         const k = `${m.id}/${q.key}`;
@@ -231,11 +243,26 @@ export default class InboxPane extends View {
     this.openPanel();
   }
 
-  open(id, cx) {
+  // The reply box of the open thread.
+  get reply() {
+    return this.replies.get(this.openId);
+  }
+
+  enter(id) {
     this.openId = id;
     this.lastScroll = null;
     this.thread = null;
+    this.newFrom = null;
+    this.jump = true;
     this.error = this.flash = "";
+    if (this.replies.has(id)) return;
+    const box = TextareaState.new({ placeholder: "Reply to the agent…", rows: 2 });
+    box.set_auto_grow(2, 8);
+    this.replies.set(id, box);
+  }
+
+  open(id, cx) {
+    this.enter(id);
     cx.notify();
     cx.spawn(async (cx) => {
       try {
@@ -255,7 +282,14 @@ export default class InboxPane extends View {
     this.lastScroll = null;
     this.thread = null;
     this.error = this.flash = "";
+    this.focus.focus();
     cx.notify();
+  }
+
+  // The pane as a window of its own, on the same thread: room for tables and long messages.
+  popOut() {
+    openOverlay({ mod: "plannotator-inbox", kind: "window", key: "plannotator-inbox", width: 760, height: 0.85,
+      props: { ...props(), mode: "window", thread: this.openId } });
   }
 
   // The drafts as sendPlan reads them: picks, plus the free-text boxes' words.
@@ -267,7 +301,8 @@ export default class InboxPane extends View {
 
   send(cx) {
     const thread = this.thread;
-    const plan = M.sendPlan(thread, this.allDrafts(), this.reply.value());
+    const reply = this.reply;
+    const plan = M.sendPlan(thread, this.allDrafts(), reply?.value());
     if (!plan.length || this.sending) return;
     this.sending = true;
     this.error = this.flash = "";
@@ -287,7 +322,7 @@ export default class InboxPane extends View {
           }
           sent++;
         }
-        this.reply.set_value("");
+        reply.set_value("");
         const answers = plan.reduce((n, p) => n + p.questions.length, 0);
         this.flash = answers ? `Sent ${answers} answer${answers > 1 ? "s" : ""} to the agent.` : "Sent to the agent.";
       } catch (e) {
@@ -388,9 +423,16 @@ export default class InboxPane extends View {
     cx.notify();
   }
 
-  // PageUp/PageDown/Home/End/Up/Down on the pane itself (not on the reply box, which
-  // has the keyboard when it's clicked): reveal the child the key means.
+  // Esc or Alt+Left: back to the list, from the reply box too (its draft stays with the
+  // thread); in the window, Esc on the list closes it. PageUp/PageDown/Home/End/Up/Down on the
+  // pane itself (not on the reply box, which has the keyboard when it's clicked): reveal the
+  // child the key means.
   onKey(e, cx) {
+    if (this.openId && (e.keystroke === "escape" || e.keystroke === "alt-left")) {
+      this.back(cx);
+      return cx.stop_propagation();
+    }
+    if (this.mode === "window" && e.keystroke === "escape") return closeOverlay(props().overlay);
     if (!this.focus.is_focused() || !SCROLL_KEYS.has(e.keystroke)) return;
     const thread = Boolean(this.openId);
     const handle = thread ? this.threadScroll : this.listScroll;
@@ -411,7 +453,7 @@ export default class InboxPane extends View {
   // ── drawing ───────────────────────────────────────────────────────────────
 
   render() {
-    const t = theme();
+    const t = this.mode === "indicator" ? theme() : M.palette(theme());
     if (this.mode === "indicator") return this.indicator(t);
     this.syncFocus();
     return v_flex().id("inbox-root").size_full().min_h(0).bg(t.background).text_color(t.foreground).text_size(13)
@@ -442,181 +484,231 @@ export default class InboxPane extends View {
     return this.url ? M.hostOf(this.url) ?? this.url : null;
   }
 
-  // Row one: title, count, the controls (fits 300 px: nothing in it shrinks but a thread's title).
-  // Row two, on the list: which Inbox, truncated, its full address in the tooltip.
+  // Everything you can press goes through here: a name for screen readers, a Tab stop with a
+  // visible ring (Enter or Space presses it), and a press that never drags the popped-out window.
+  // The element needs a border for the ring.
+  press(t, el, label, onClick) {
+    return el.role("button").accessibility_label(label).tab_index(0).focus((s) => s.border_color(t.accent))
+      .cursor_pointer().on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click(onClick);
+  }
+
+  // A 36 px square with an icon.
+  iconButton(t, id, icon, label, onClick) {
+    return this.press(t, div().id(id).flex_none().size(36).rounded(9).border(1).border_color(CLEAR).flex().items_center().justify_center()
+      .text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).active((s) => s.bg(t.selected)), label, onClick)
+      .tooltip(label).child(svg(icon).size(16));
+  }
+
+  // The one filled button of a screen.
+  solidButton(t, id, label, onClick) {
+    return this.press(t, div().id(id).flex_none().self_start().px(14).h(34).rounded(9).border(1).border_color(CLEAR).flex().items_center()
+      .bg(t.solid).text_color(t.solid_foreground).font_semibold().hover((s) => s.opacity(0.88)), label, onClick).child(label);
+  }
+
+  // A small tinted label. `tone` is a color; the text is that color, lifted until it reads.
+  pill(t, label, tone) {
+    const ground = M.mix(t.background, tone, 0.2);
+    return div().flex_none().px(8).h(20).rounded(10).bg(ground).text_color(M.readable(tone, [ground], t.foreground))
+      .text_size(11).font_semibold().whitespace_nowrap().flex().items_center().child(label);
+  }
+
+  // Row one: in the list, the title and how many wait; in a thread, one wide Back button that holds
+  // the thread's name. Then the window and browser buttons. Fits 280 px.
+  // Row two, on the list: which Inbox (its full address in the tooltip) and the space filter.
   header(t) {
     const waiting = M.waitingCount(this.list);
     const spaceOn = this.filter?.kind === "space" && this.filter.space == null;
     const host = this.source();
-    const top = h_flex().h(36).flex_none().px(10).gap(8).items_center()
-      .when(Boolean(this.openId), (el) => el.child(this.iconButton(t, "back", "chevron-left", "Back to the Inbox", (_e, cx) => this.back(cx))))
+    const name = this.thread?.thread_name || this.thread?.subject || "…";
+    const top = h_flex().h(46).flex_none().px(6).gap(2).items_center()
       .child(this.openId
-        ? div().flex_1().min_w(0).truncate().font_semibold().child(this.thread?.thread_name || this.thread?.subject || "…")
-        : div().flex_none().font_semibold().child("Inbox"))
-      .when(!this.openId && waiting > 0, (el) => el.child(
-        div().flex_none().px(7).h(18).rounded(9).bg(t.accent).text_color(t.accent_foreground).text_size(11).font_semibold()
-          .whitespace_nowrap().flex().items_center().child(`${waiting} waiting`)))
-      .when(!this.openId, (el) => el.child(div().flex_1().min_w(0)))
-      .when(this.status === "ready" && !this.openId, (el) => el.child(
-        div().id("this-space").flex_none().px(6).h(24).rounded(5).flex().items_center().text_size(12).whitespace_nowrap()
-          .text_color(spaceOn ? t.foreground : t.muted).when(spaceOn, (e) => e.bg(t.selected))
-          .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
-          .tooltip("Only threads in the space you're in")
-          .on_click((_e, cx) => this.toggleSpaceFilter(cx)).child("This space")))
+        ? this.press(t, h_flex().id("back").flex_1().min_w(0).h(36).pl(6).pr(10).gap(6).items_center().rounded(9).border(1).border_color(CLEAR)
+          .hover((s) => s.bg(t.hover)).active((s) => s.bg(t.selected)), `Back to the Inbox from ${name}`, (_e, cx) => this.back(cx))
+          .tooltip("Back to the Inbox (Esc)")
+          .child(svg(`${ICONS}/chevron-left.svg`).size(16).flex_none().text_color(t.muted))
+          .child(div().flex_1().min_w(0).truncate().text_size(13.5).font_semibold().child(name))
+        : h_flex().flex_1().min_w(0).pl(8).gap(8).items_center()
+          .child(div().flex_none().text_size(15).font_semibold().child("Inbox"))
+          .when(waiting > 0, (el) => el.child(this.pill(t, `${waiting} waiting`, t.accent))))
+      .when(this.status === "ready" && this.mode === "pane", (el) => el.child(
+        this.iconButton(t, "pop-out", "mods/plannotator-inbox/expand.svg", "Open in a larger window", () => this.popOut())))
       .when(this.status === "ready", (el) => el.child(
-        div().id("open-browser").flex_none().size(24).rounded(5).flex().items_center().justify_center().text_size(14).text_color(t.muted)
-          .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Open in browser")
-          .on_click((_e, cx) => this.openInBrowser(cx)).child("↗")));
-    return v_flex().flex_none().bg(t.chrome).border_b(1).border_color(t.border)
+        this.iconButton(t, "open-browser", "mods/plannotator-inbox/external.svg", "Open in browser", (_e, cx) => this.openInBrowser(cx))))
+      .when(this.mode === "window", (el) => el.child(
+        this.iconButton(t, "close-window", `${ICONS}/x.svg`, "Close", () => closeOverlay(props().overlay))));
+    return v_flex().flex_none().bg(t.chrome).border_b(1).border_color(t.line)
       .child(top)
-      .when(!this.openId, (el) => el.child(
-        div().id("inbox-source").px(10).pb(6).truncate().text_size(11.5).text_color(t.dim)
-          .tooltip(this.url ?? "The Inbox on this computer").child(host ?? "this computer")));
+      .when(!this.openId, (el) => el.child(h_flex().pl(14).pr(8).pb(6).gap(8).items_center()
+        .child(div().id("inbox-source").flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim)
+          .tooltip(this.url ?? "The Inbox on this computer").child(host ?? "this computer"))
+        .when(this.status === "ready", (row) => row.child(
+          this.press(t, div().id("this-space").flex_none().px(10).h(28).rounded(14).border(1).border_color(spaceOn ? t.ask_line : t.line).flex().items_center()
+            .text_size(12).whitespace_nowrap().text_color(spaceOn ? t.foreground : t.muted).when(spaceOn, (e) => e.bg(t.mine))
+            .hover((s) => s.bg(t.hover).text_color(t.foreground)), spaceOn ? "Show threads from every space" : "Show only this space", (_e, cx) => this.toggleSpaceFilter(cx))
+            .tooltip(spaceOn ? "Show threads from every space" : "Only threads in the space you're in").child("This space")))));
   }
 
-  // The active filter, with a × that clears it.
+  // The active filter; pressing it clears it.
   filterChip(t) {
-    return h_flex().flex_none().px(10).py(6).gap(8).items_center().border_b(1).border_color(t.border)
-      .child(h_flex().gap(6).items_center().pl(9).h(22).rounded(11).bg(t.selected).text_size(12)
-        .child(div().truncate().child(this.filterLabel()))
-        .child(div().id("clear-filter").flex_none().size(22).rounded(11).flex().items_center().justify_center().text_color(t.muted)
-          .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
-          .on_click((_e, cx) => this.clearFilter(cx)).child("×")));
-  }
-
-  iconButton(t, id, icon, _label, onClick) {
-    return div().id(id).flex_none().size(24).rounded(5).flex().items_center().justify_center().text_color(t.muted)
-      .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(onClick)
-      .child(svg(`${ICONS}/${icon}.svg`).size(14));
+    return h_flex().flex_none().px(10).py(8).items_center().border_b(1).border_color(t.line)
+      .child(this.press(t, h_flex().id("clear-filter").min_w(0).gap(8).items_center().pl(12).pr(10).h(28).rounded(14).border(1).border_color(t.ask_line)
+        .bg(t.mine).text_size(12).hover((s) => s.bg(t.hover)), `Clear filter: ${this.filterLabel()}`, (_e, cx) => this.clearFilter(cx))
+        .tooltip("Clear filter")
+        .child(div().min_w(0).truncate().child(this.filterLabel()))
+        .child(svg(`${ICONS}/x.svg`).size(12).flex_none().text_color(t.muted)));
   }
 
   placeholder(t) {
     const offline = this.status === "offline";
     const host = this.source();
-    const button = (id, label, onClick) => div().id(id).flex_none().self_start().px(12).h(28).rounded(6).flex().items_center()
-      .bg(t.solid).text_color(t.solid_foreground).font_semibold().cursor_pointer().hover((s) => s.opacity(0.88))
-      .on_click(onClick).child(label);
     // Another computer's Inbox: say which, and only offer to look again (never to start one here).
     if (host) {
-      return v_flex().flex_1().p(18).gap(10).text_color(t.muted)
+      return v_flex().flex_1().p(18).gap(12).text_color(t.muted)
         .child(div().child(offline ? `Can't reach ${host}.` : `Connecting to ${host}…`))
         .when(offline, (el) => el
-          .child(button("retry-inbox", "Retry", (_e, cx) => this.retry(cx)))
+          .child(this.solidButton(t, "retry-inbox", "Retry", (_e, cx) => this.retry(cx)))
           .child(div().text_size(12).text_color(t.dim).child("Check that its Inbox is running and published, and that this computer can reach it. It tries again every few seconds.")));
     }
-    return v_flex().flex_1().p(18).gap(10).text_color(t.muted)
+    return v_flex().flex_1().p(18).gap(12).text_color(t.muted)
       .child(div().child(offline ? "The Plannotator Inbox isn't running." : "Connecting to the Plannotator Inbox…"))
       .when(offline, (el) => el
-        .child(button("start-inbox", "Start the Inbox", (_e, cx) => this.start(cx)))
+        .child(this.solidButton(t, "start-inbox", "Start the Inbox", (_e, cx) => this.start(cx)))
         .child(div().text_size(12).text_color(t.dim).child("It also starts by itself when an agent sends you something.")));
+  }
+
+  // A scroll area whose bar always shows: how much there is stays in view.
+  scrollArea(id, handle) {
+    return v_flex().id(id).flex_1().min_h(0).overflow_y_scrollbar().mode("always").track_scroll(handle)
+      .on_mouse_down("left", (_e, cx) => { this.focus.focus(); cx.stop_propagation(); });
   }
 
   listView(t) {
     const groups = M.groupSections(this.visibleList());
-    const body = v_flex().id("inbox-list").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.listScroll)
-      .on_mouse_down("left", () => this.focus.focus());
+    const body = this.scrollArea("inbox-list", this.listScroll).pb(10);
     if (!groups.length) {
       this.listCount = 0;
       // Filtered to nothing, with threads outside the filter: say so, and offer them all.
       if (this.filter && M.groupSections(this.list).length) {
-        return body.child(v_flex().p(18).gap(10).text_color(t.muted)
+        return body.child(v_flex().p(18).gap(12).text_color(t.muted)
           .child(div().child(this.filter.kind === "session" ? "No threads from that session." : "No threads in this space."))
-          .child(div().id("show-all").flex_none().self_start().px(12).h(28).rounded(6).flex().items_center()
-            .bg(t.solid).text_color(t.solid_foreground).font_semibold().cursor_pointer().hover((s) => s.opacity(0.88))
-            .on_click((_e, cx) => this.clearFilter(cx)).child("Show all")));
+          .child(this.solidButton(t, "show-all", "Show all", (_e, cx) => this.clearFilter(cx))));
       }
       return body.child(div().p(18).text_color(t.muted).child("Nothing in your Inbox."));
     }
     const children = groups.flatMap((g) => {
       const folded = this.folded.has(g.id);
-      const head = h_flex().id(`sec-${g.id}`).h(28).px(12).gap(6).items_center().text_size(11).font_semibold()
-        .text_color(M.WAITS_ON_YOU.has(g.id) ? t.foreground : t.muted).cursor_pointer().hover((s) => s.bg(t.hover))
-        .on_click((_e, cx) => { folded ? this.folded.delete(g.id) : this.folded.add(g.id); cx.notify(); })
-        .child(svg(`${ICONS}/chevron-${folded ? "right" : "down"}.svg`).size(11).text_color(t.dim))
-        .child(div().child(g.label.toUpperCase()))
-        .child(div().text_color(t.dim).child(String(g.rows.length)));
+      const tone = M.toneOf(t, g.id);
+      const head = this.press(t, h_flex().id(`sec-${g.id}`).flex_none().mx(8).mt(8).h(32).px(6).gap(8).items_center().rounded(8).border(1).border_color(CLEAR)
+        .text_size(12.5).font_semibold().hover((s) => s.bg(t.hover)), `${g.label}, ${g.rows.length}, ${folded ? "folded" : "open"}`,
+      (_e, cx) => { folded ? this.folded.delete(g.id) : this.folded.add(g.id); cx.notify(); })
+        .child(svg(`${ICONS}/chevron-${folded ? "right" : "down"}.svg`).size(12).flex_none().text_color(t.dim))
+        .child(div().text_color(M.readable(tone, [t.background], t.foreground)).child(g.label))
+        .child(div().text_color(t.dim).font_medium().child(String(g.rows.length)));
       return [head, ...(folded ? [] : g.rows.map((r) => this.row(t, r)))];
     });
     this.listCount = children.length;
     return body.children(children);
   }
 
+  // A thread as a card: its project (in that project's color) and age, its name, then what it says or asks.
   row(t, r) {
-    const fresh = r.unread || r.unseen > 0;
-    const q = r.questions ?? {};
-    const urgent = r.section === "stopped" || r.section === "holding";
-    const meta = [
-      r.project?.name ?? this.list?.projects?.find((p) => p.id === r.project_id)?.name,
-      q.open ? `${q.open} open question${q.open > 1 ? "s" : ""}` : r.answered_not_sent ? "answered, not sent" : null,
-      M.ago(r.last_at),
-    ].filter(Boolean).join(" · ");
-    return v_flex().id(`row-${r.thread_id}`).px(12).py(7).gap(2).cursor_pointer().hover((s) => s.bg(t.hover))
-      .on_click((_e, cx) => this.open(r.thread_id, cx))
-      .child(h_flex().gap(7).items_center()
-        .child(div().flex_none().size(6).rounded(3).bg(fresh ? (urgent ? t.blocked : t.accent) : "#00000000"))
-        .child(div().flex_1().min_w(0).truncate().when(fresh, (el) => el.font_semibold()).child(r.thread_name || r.subject || "(no subject)")))
-      .child(div().pl(13).truncate().text_size(11.5).text_color(urgent ? t.blocked : t.dim).child(meta))
-      .when(Boolean(q.prompt), (el) => el.child(div().pl(13).truncate().text_size(11.5).text_color(t.muted).child(q.prompt)));
+    const fresh = Boolean(r.unread || r.unseen > 0) && r.section !== "sent" && r.section !== "quiet";
+    const project = r.project?.name ?? this.list?.projects?.find((p) => p.id === r.project_id)?.name ?? "";
+    const hue = M.readable(M.hueOf(t, project), [t.card, t.hover], t.foreground);
+    const name = r.thread_name || r.subject || "(no subject)";
+    const pill = M.rowPill(r);
+    const says = r.questions?.prompt || r.latest_preview || "";
+    const label = [fresh && "Unread", name, project, pill?.label, M.ago(r.last_at)].filter(Boolean).join(", ");
+    return this.press(t, v_flex().id(`row-${r.thread_id}`).flex_none().ml(8).mr(14).mt(6).px(12).py(10).gap(4).rounded(11).border(1).border_color(t.line).bg(t.card)
+      .hover((s) => s.bg(t.hover)).active((s) => s.bg(t.selected)), label, (_e, cx) => this.open(r.thread_id, cx))
+      .child(h_flex().gap(6).items_center().text_size(11.5)
+        .child(div().flex_none().size(8).rounded(3).bg(hue))
+        .child(div().flex_1().min_w(0).truncate().font_medium().text_color(hue).child(project))
+        .child(div().flex_none().text_color(t.dim).child(M.ago(r.last_at))))
+      .child(h_flex().gap(8).items_center()
+        .child(div().flex_1().min_w(0).truncate().text_size(13.5).text_color(fresh ? t.foreground : t.muted)
+          .when(fresh, (el) => el.font_semibold()).child(name))
+        .when(fresh, (el) => el.child(div().flex_none().size(8).rounded(4).bg(t.accent))))
+      .when(Boolean(says || pill), (el) => el.child(h_flex().gap(8).items_center()
+        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(says))
+        .when(Boolean(pill), (row) => row.child(this.pill(t, pill.label, t[pill.tone])))));
   }
 
   threadView(t) {
     const thread = this.thread;
-    const scroll = v_flex().id("inbox-thread").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.threadScroll)
-      .on_mouse_down("left", () => this.focus.focus());
-    if (!thread) return v_flex().flex_1().min_h(0).child(scroll.child(div().p(18).text_color(t.muted).child(this.error || "Loading…")));
-    const drafts = this.allDrafts();
-    const plan = M.sendPlan(thread, drafts, this.reply.value());
+    const scroll = this.scrollArea("inbox-thread", this.threadScroll).pb(12);
+    if (!thread) return v_flex().flex_1().min_h(0).child(scroll.child(div().p(18).text_color(this.error ? t.blocked : t.muted).child(this.error || "Loading…")));
+    const plan = M.sendPlan(thread, this.allDrafts(), this.reply.value());
     return v_flex().flex_1().min_h(0)
-      .child(scroll.children((thread.messages ?? []).map((m) => this.message(t, m))))
+      .child(scroll.children((thread.messages ?? []).map((m, i) => this.message(t, m, i))))
       .child(this.composer(t, plan));
   }
 
-  message(t, m) {
+  // The agent's messages are neutral cards led by its mark; yours are tinted and set in from the left.
+  // The "New" line belongs to the message under it, so a message's index is its place in the scroll area.
+  message(t, m, i) {
     const agent = m.author?.kind === "agent";
     const body = M.displayBody(m.body);
-    return v_flex().px(14).py(10).gap(8).border_b(1).border_color(t.border)
-      .child(h_flex().gap(8).items_center().text_size(12)
-        .child(div().font_semibold().text_color(agent ? t.foreground : t.accent).child(agent ? m.author?.name || "Agent" : "You"))
-        .child(div().text_color(t.dim).child(M.ago(m.created_at))))
-      .when(Boolean(body), (el) => el.child(
-        TextView.markdown(`md-${m.id}`, body).selectable(true)
-          .on_link_click((url, cx) => { if (/^https?:\/\//i.test(url)) cx.open_url(url); })))
-      .children((m.questions ?? []).map((q) => this.question(t, m, q)));
+    const who = agent ? m.author?.name || "Agent" : "You";
+    const hue = agent ? M.hueOf(t, who) : t.accent;
+    const mark = M.mix(t.background, hue, 0.24);
+    return v_flex().flex_none().pt(10).pl(agent ? 10 : 36).pr(16).gap(10)
+      .when(i === this.newFrom, (el) => el.child(h_flex().gap(8).items_center().text_size(11.5).font_semibold().text_color(M.readable(t.accent, [t.background], t.foreground))
+        .child(div().flex_1().h(1).bg(t.ask_line)).child("New since you looked").child(div().flex_1().h(1).bg(t.ask_line))))
+      .child(v_flex().px(12).py(11).gap(9).rounded(12).border(1).border_color(agent ? t.line : M.mix(t.background, t.accent, 0.34)).bg(agent ? t.card : t.mine)
+        .child(h_flex().gap(8).items_center().text_size(12.5)
+          .child(div().flex_none().size(22).rounded(7).bg(mark).text_color(M.readable(hue, [mark], t.foreground)).text_size(11.5).font_semibold()
+            .flex().items_center().justify_center().child(m.author?.host === "pi" ? "π" : who.slice(0, 1).toUpperCase()))
+          .child(div().flex_1().min_w(0).truncate().font_semibold().child(who))
+          .child(div().flex_none().text_size(11.5).text_color(t.dim).child(M.ago(m.created_at))))
+        .when(Boolean(body), (el) => el.child(this.markdown(`md-${m.id}`, body)))
+        .children((m.questions ?? []).map((q) => this.question(t, m, q))));
+  }
+
+  markdown(id, text) {
+    return TextView.markdown(id, text).selectable(true)
+      .on_link_click((url, cx) => { if (/^https?:\/\//i.test(url)) cx.open_url(url); });
   }
 
   question(t, m, q) {
     const k = `${m.id}/${q.key}`;
     const open = M.isOpen(q);
-    const card = v_flex().p(10).gap(8).rounded(8).border(1).border_color(open ? t.accent : t.border).bg(t.surface)
-      .child(div().font_semibold().child(q.prompt ?? ""))
-      .when(Boolean(q.context), (el) => el.child(div().text_size(12).text_color(t.muted).child(q.context)));
+    const card = v_flex().p(12).gap(9).rounded(11).border(1).border_color(open ? t.ask_line : t.line).bg(open ? t.ask : t.background)
+      .when(open, (el) => el.child(h_flex().child(this.pill(t, q.kind === "multi" ? "Question · pick any" : "Question", t.accent))))
+      .child(div().text_size(13.5).font_semibold().child(q.prompt ?? ""))
+      .when(Boolean(q.context), (el) => el.child(div().text_size(12.5).text_color(t.muted).child(this.markdown(`ctx-${k}`, M.displayBody(q.context)))));
     if (q.kind === "action") return card.child(div().text_size(12).text_color(t.muted).child("An action item: open it in the browser to mark it done."));
     if (!open) {
       const a = q.answer;
       const said = a ? [...(a.selected ?? []), a.other, a.text].filter(Boolean).join(", ") : "";
-      return card.child(h_flex().gap(6).items_center().text_size(12).text_color(t.muted)
-        .child(svg(`${ICONS}/${q.state === "sent" ? "circle-check" : "clock"}.svg`).size(12))
-        .child(div().child(STATE_WORDS[q.state] ?? q.state ?? ""))
-        .when(Boolean(said), (el) => el.child(div().text_color(t.foreground).truncate().child(`· ${said}`))));
+      const sent = q.state === "sent";
+      return card.child(h_flex().gap(6).items_start().text_size(12).text_color(t.muted)
+        .child(svg(`${ICONS}/${sent ? "circle-check" : "clock"}.svg`).size(14).mt(1).flex_none().text_color(sent ? t.done : t.dim))
+        .child(div().flex_1().min_w(0).child(`${STATE_WORDS[q.state] ?? q.state ?? ""}${said ? `: ${said}` : ""}`)));
     }
     if (q.kind === "text") {
       const state = this.texts.get(k);
-      return card.when(Boolean(state), (el) => el.child(Textarea.new(state)))
-        .when(Boolean(q.suggested_text), (el) => el.child(div().text_size(11.5).text_color(t.dim).child(`Suggested: ${q.suggested_text}`)));
+      return card.when(Boolean(state), (el) => el.child(this.field(t, state)))
+        .when(Boolean(q.suggested_text), (el) => el.child(div().text_size(12).text_color(t.muted).child(`Suggested: ${q.suggested_text}`)));
     }
     const chosen = new Set(this.drafts[k]?.selected ?? []);
-    return card.children((q.choices ?? []).map((c, i) => {
-      const on = chosen.has(c.label);
-      return v_flex().id(`ch-${m.id}-${q.key}-${i}`).px(8).py(6).gap(2).rounded(6).border(1)
-        .border_color(on ? t.accent : t.border).bg(on ? t.selected : t.background).cursor_pointer()
-        .hover((s) => s.bg(on ? t.selected : t.hover))
-        .on_click((_e, cx) => { this.pick(k, q, c.label); cx.notify(); })
-        .child(h_flex().gap(8).items_center()
-          .child(div().flex_none().text_color(on ? t.accent : t.dim).child(q.kind === "multi" ? (on ? "☑" : "☐") : on ? "●" : "○"))
-          .child(div().flex_1().min_w(0).child(c.label))
-          .when(Boolean(c.recommended), (el) => el.child(div().flex_none().px(6).rounded(4).text_size(10.5).bg(t.hover).text_color(t.muted).child("recommended"))))
-        .when(Boolean(c.description), (el) => el.child(div().pl(20).text_size(11.5).text_color(t.muted).child(c.description)));
-    }));
+    return card.children((q.choices ?? []).map((c, i) => this.choice(t, `ch-${m.id}-${q.key}-${i}`, q, c, chosen.has(c.label), (_e, cx) => { this.pick(k, q, c.label); cx.notify(); })));
+  }
+
+  choice(t, id, q, c, on, onClick) {
+    const multi = q.kind === "multi";
+    const box = div().flex_none().mt(1).size(16).rounded(multi ? 5 : 8).border(1).border_color(on ? t.accent : t.control).flex().items_center().justify_center()
+      .when(on, (el) => (multi
+        ? el.bg(t.accent).child(svg(`${ICONS}/check.svg`).size(11).text_color(t.accent_foreground))
+        : el.child(div().size(8).rounded(4).bg(t.accent))));
+    return this.press(t, h_flex().id(id).w_full().px(10).py(9).gap(10).items_start().rounded(9).border(1).border_color(on ? t.accent : t.line)
+      .bg(on ? t.mine : t.background).hover((s) => s.bg(on ? t.mine : t.hover)),
+    [c.label, c.recommended && "recommended", on && "selected"].filter(Boolean).join(", "), onClick)
+      .child(box)
+      .child(v_flex().flex_1().min_w(0).gap(3)
+        .child(div().font_medium().child(c.label))
+        .when(Boolean(c.description), (el) => el.child(div().text_size(12).text_color(t.muted).child(c.description)))
+        .when(Boolean(c.recommended), (el) => el.child(h_flex().child(this.pill(t, "Recommended", t.done)))));
   }
 
   pick(k, q, label) {
@@ -627,18 +719,23 @@ export default class InboxPane extends View {
     this.drafts[k] = { selected: [...selected] };
   }
 
+  // A text box you can see is one.
+  field(t, state) {
+    return div().px(10).py(8).rounded(10).border(1).border_color(t.control).bg(t.background)
+      .on_mouse_down("left", (_e, cx) => { state.focus(); cx.stop_propagation(); }).child(Textarea.new(state));
+  }
+
   composer(t, plan) {
     const answers = plan.reduce((n, p) => n + p.questions.length, 0);
     const ready = plan.length > 0 && !this.sending;
     const label = this.sending ? "Sending…" : answers ? `Send ${answers} answer${answers > 1 ? "s" : ""}` : "Send";
     const note = this.error || this.flash;
-    return v_flex().flex_none().p(10).gap(8).bg(t.chrome).border_t(1).border_color(t.border)
-      .child(Textarea.new(this.reply))
+    return v_flex().flex_none().p(10).gap(8).bg(t.chrome).border_t(1).border_color(t.line)
+      .child(this.field(t, this.reply))
       .child(h_flex().gap(8).items_center()
-        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(this.error ? t.blocked : t.dim).child(note))
-        .child(div().id("send").flex_none().px(14).h(28).rounded(6).flex().items_center().font_semibold()
-          .bg(ready ? t.solid : t.hover).text_color(ready ? t.solid_foreground : t.dim)
-          .when(ready, (el) => el.cursor_pointer().hover((s) => s.opacity(0.88)))
-          .on_click((_e, cx) => this.send(cx)).child(label)));
+        .child(div().flex_1().min_w(0).text_size(12).text_color(this.error ? M.readable(t.blocked, [t.chrome], t.foreground) : t.muted).child(note))
+        .child(this.press(t, div().id("send").flex_none().px(16).h(34).rounded(9).border(1).border_color(CLEAR).flex().items_center().font_semibold()
+          .bg(ready ? t.accent : t.hover).text_color(ready ? t.accent_foreground : t.dim)
+          .when(ready, (el) => el.hover((s) => s.opacity(0.88))), label, (_e, cx) => this.send(cx)).child(label)));
   }
 }
