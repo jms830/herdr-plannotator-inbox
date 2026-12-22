@@ -121,7 +121,7 @@ export function linkTarget(url, message, thread) {
   let path = link.replace(/^file:\/\//i, "").replace(/[#?].*$/, "");
   try { path = decodeURIComponent(path); } catch { /* a % that isn't an escape */ }
   path = path.replace(/:\d+(?:[:-]\d+)*$/, "").replace(/^(?:~|\.{1,2})?\/(?:\.\.?\/)*/, (s) => (s === "/" ? s : ""));
-  const messages = [message, ...(thread?.messages ?? []).toReversed()];
+  const messages = [message, ...[...(thread?.messages ?? [])].reverse()];
   const file = path && messages.flatMap((m) => m?.attachments ?? [])
     .find((a) => [a.path, a.named_path].some((p) => p && (p === path || p.endsWith(path.startsWith("/") ? path : `/${path}`))));
   return { hash: file ? `${here}&file=${encodeURIComponent(file.id)}` : `${here}&msg=${message?.id}` };
