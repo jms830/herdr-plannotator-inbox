@@ -109,6 +109,24 @@ export function displayBody(body) {
   return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
+// Where a link in a message goes. `{ url }`: a web page. `{ thread, hash }`: another thread, or
+// `{ hash }`: a place in the Inbox's window. A file path is a file the message (else the thread) has attached,
+// and opens there to read and mark up; one that isn't attached opens the message itself.
+export function linkTarget(url, message, thread) {
+  const link = String(url ?? "").trim();
+  if (/^https?:\/\//i.test(link)) return { url: link };
+  const to = /^#thread=(msg_[0-9A-Z]{26})(?:&msg=(msg_[0-9A-Z]{26}))?/.exec(link);
+  if (to) return { thread: to[1], hash: `thread=${to[1]}${to[2] ? `&msg=${to[2]}` : ""}` };
+  const here = `thread=${message?.thread_id ?? thread?.id ?? message?.id}`;
+  let path = link.replace(/^file:\/\//i, "").replace(/[#?].*$/, "");
+  try { path = decodeURIComponent(path); } catch { /* a % that isn't an escape */ }
+  path = path.replace(/:\d+(?:[:-]\d+)*$/, "").replace(/^(?:~|\.{1,2})?\/(?:\.\.?\/)*/, (s) => (s === "/" ? s : ""));
+  const messages = [message, ...(thread?.messages ?? []).toReversed()];
+  const file = path && messages.flatMap((m) => m?.attachments ?? [])
+    .find((a) => [a.path, a.named_path].some((p) => p && (p === path || p.endsWith(path.startsWith("/") ? path : `/${path}`))));
+  return { hash: file ? `${here}&file=${encodeURIComponent(file.id)}` : `${here}&msg=${message?.id}` };
+}
+
 // "just now", "5m", "3h", "2d", else the date.
 export function ago(iso, now = Date.now()) {
   const t = Date.parse(iso ?? "");

@@ -661,13 +661,20 @@ export default class InboxPane extends View {
             .flex().items_center().justify_center().child(m.author?.host === "pi" ? "π" : who.slice(0, 1).toUpperCase()))
           .child(div().flex_1().min_w(0).truncate().font_semibold().child(who))
           .child(div().flex_none().text_size(11.5).text_color(t.dim).child(M.ago(m.created_at))))
-        .when(Boolean(body), (el) => el.child(this.markdown(`md-${m.id}`, body)))
+        .when(Boolean(body), (el) => el.child(this.markdown(`md-${m.id}`, body, m)))
         .children((m.questions ?? []).map((q) => this.question(t, m, q))));
   }
 
-  markdown(id, text) {
-    return TextView.markdown(id, text).selectable(true)
-      .on_link_click((url, cx) => { if (/^https?:\/\//i.test(url)) cx.open_url(url); });
+  markdown(id, text, message) {
+    return TextView.markdown(id, text).selectable(true).on_link_click((url, cx) => this.openLink(url, message, cx));
+  }
+
+  openLink(url, message, cx) {
+    const to = M.linkTarget(url, message, this.thread);
+    if (to.url) return cx.open_url(to.url);
+    if (!this.inbox) return;
+    if (to.thread && to.thread !== this.openId) return this.open(to.thread, cx);
+    cx.open_url(`${this.inbox.base}/#${to.hash}`);
   }
 
   question(t, m, q) {
@@ -676,7 +683,7 @@ export default class InboxPane extends View {
     const card = v_flex().p(12).gap(9).rounded(11).border(1).border_color(open ? t.ask_line : t.line).bg(open ? t.ask : t.background)
       .when(open, (el) => el.child(h_flex().child(this.pill(t, q.kind === "multi" ? "Question · pick any" : "Question", t.accent))))
       .child(div().text_size(13.5).font_semibold().child(q.prompt ?? ""))
-      .when(Boolean(q.context), (el) => el.child(div().text_size(12.5).text_color(t.muted).child(this.markdown(`ctx-${k}`, M.displayBody(q.context)))));
+      .when(Boolean(q.context), (el) => el.child(div().text_size(12.5).text_color(t.muted).child(this.markdown(`ctx-${k}`, M.displayBody(q.context), m))));
     if (q.kind === "action") return card.child(div().text_size(12).text_color(t.muted).child("An action item: open it in the browser to mark it done."));
     if (!open) {
       const a = q.answer;

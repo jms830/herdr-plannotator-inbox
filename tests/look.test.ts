@@ -18,6 +18,22 @@ test("small text reads at 4.5:1 on every ground the pane draws it on, in dark an
   }
 });
 
+test("a link in a message opens the web page, the attached file, or the other thread", () => {
+  const id = (c: string) => `msg_${c.repeat(26)}`;
+  const old = { id: id("A"), thread_id: id("A"), attachments: [{ id: "att_1", path: "/w/app/docs/plan.md" }] };
+  const m = { id: id("B"), thread_id: id("A"), attachments: [{ id: "att_2", path: "/w/app/docs/my draft.md" }] };
+  const thread = { messages: [old, m] };
+  const go = (url: string) => M.linkTarget(url, m, thread);
+  expect(go("https://x.dev/a?b#c")).toEqual({ url: "https://x.dev/a?b#c" });
+  for (const l of ["docs/my%20draft.md", "./docs/my draft.md#part", "/w/app/docs/my draft.md", "~/app/docs/my draft.md:12"]) {
+    expect(go(l)).toEqual({ hash: `thread=${id("A")}&file=att_2` });
+  }
+  expect(go("docs/plan.md:3-9").hash).toBe(`thread=${id("A")}&file=att_1`);
+  // Not attached, or a scheme we don't open: the message in the Inbox's window, never the link itself.
+  for (const l of ["docs/other.md", "raft.md", "javascript:alert(1)", ""]) expect(go(l)).toEqual({ hash: `thread=${id("A")}&msg=${id("B")}` });
+  expect(go(`#thread=${id("C")}&msg=${id("D")}`)).toEqual({ thread: id("C"), hash: `thread=${id("C")}&msg=${id("D")}` });
+});
+
 test("a color that already reads is left alone; one that isn't hex passes through", () => {
   expect(M.readable("#ffffff", ["#000000"], "#eeeeee")).toBe("#ffffff");
   expect(M.readable("rebeccapurple", ["#000000"], "#eeeeee")).toBe("rebeccapurple");
